@@ -1,0 +1,575 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<title>Root Menu Fixer/Porter</title>
+<meta name="claude:search" content="Dark terminal-styled dev tool for game reverse engineering. You drop in an Il2CppDumper dump.cs and a Frida JS/TS menu script; it parses the dump's classes, fields and methods, cross-references every name-based lookup and hardcoded hex offset in the menu against it, and reports which are still valid, which are stale and auto-fixable, which are ambiguous and need manual verification, and which symbols are missing (likely wrong build or renamed). Produces a downloadable patched script with inline TODO comments plus a Markdown report. Resembles an IL2CPP offset diffing / game-hack maintenance utility, all client-side, nothing uploaded.">
+<link rel="icon" href="data:,">
+<style>
+  :root{
+    --bg:#0b0d10; --panel:#12151a; --panel2:#171b21; --border:#242a33;
+    --text:#d7dde5; --dim:#8a93a1; --accent:#5ad1a8; --accent2:#4aa3ff;
+    --warn:#e6b85c; --bad:#e2616b; --ok:#5ad1a8; --mono: 'JetBrains Mono','Fira Code',Consolas,monospace;
+  }
+  *{box-sizing:border-box;}
+  body{
+    margin:0; background:var(--bg); color:var(--text);
+    font-family:var(--mono); font-size:13px; line-height:1.5;
+    padding:24px;
+  }
+  h1{font-size:18px; margin:0 0 4px 0; color:var(--accent);}
+  .sub{color:var(--dim); margin-bottom:20px; font-size:12.5px;}
+  .grid{display:grid; grid-template-columns:1fr 1fr; gap:16px; margin-bottom:16px;}
+  @media (max-width:820px){ .grid{grid-template-columns:1fr;} }
+  .drop{
+    background:var(--panel); border:2px dashed var(--border); border-radius:8px;
+    padding:20px; text-align:center; cursor:pointer; transition:border-color .15s, background .15s;
+    min-height:110px; display:flex; flex-direction:column; align-items:center; justify-content:center;
+  }
+  .drop:hover, .drop.drag{ border-color:var(--accent2); background:var(--panel2); }
+  .drop .label{ color:var(--accent2); font-weight:600; margin-bottom:6px; }
+  .drop .hint{ color:var(--dim); font-size:11.5px; }
+  .drop .fname{ color:var(--ok); margin-top:8px; font-size:12px; word-break:break-all; }
+  input[type=file]{ display:none; }
+  button{
+    font-family:var(--mono); background:var(--accent); color:#06120e; border:none;
+    padding:10px 18px; border-radius:6px; font-weight:700; font-size:13px; cursor:pointer;
+  }
+  button:disabled{ background:#2a2f36; color:#636a74; cursor:not-allowed; }
+  button.secondary{ background:var(--panel2); color:var(--text); border:1px solid var(--border); }
+  .actions{ display:flex; gap:10px; align-items:center; margin:16px 0; flex-wrap:wrap; }
+  .stat{
+    background:var(--panel); border:1px solid var(--border); border-radius:6px;
+    padding:8px 12px; font-size:12px; color:var(--dim);
+  }
+  .stat b{ color:var(--text); }
+  .tabs{ display:flex; gap:6px; margin:16px 0 8px 0; flex-wrap:wrap; }
+  .tab{
+    background:var(--panel); border:1px solid var(--border); color:var(--dim);
+    padding:6px 12px; border-radius:16px; font-size:12px; cursor:pointer;
+  }
+  .tab.active{ border-color:var(--accent2); color:var(--text); background:var(--panel2); }
+  table{ width:100%; border-collapse:collapse; font-size:12px; }
+  thead th{
+    text-align:left; color:var(--dim); font-weight:600; padding:8px 10px;
+    border-bottom:1px solid var(--border); position:sticky; top:0; background:var(--bg);
+  }
+  tbody td{ padding:8px 10px; border-bottom:1px solid var(--border); vertical-align:top; }
+  tbody tr:hover{ background:var(--panel); }
+  .badge{ padding:2px 8px; border-radius:10px; font-size:11px; font-weight:700; display:inline-block; }
+  .badge.ok{ background:rgba(90,209,168,.15); color:var(--ok); }
+  .badge.fixed{ background:rgba(74,163,255,.15); color:var(--accent2); }
+  .badge.suggest{ background:rgba(230,184,92,.15); color:var(--warn); }
+  .badge.bad{ background:rgba(226,97,107,.15); color:var(--bad); }
+  .mono{ font-family:var(--mono); }
+  .dim{ color:var(--dim); }
+  .log{
+    background:var(--panel); border:1px solid var(--border); border-radius:6px;
+    padding:10px 12px; max-height:140px; overflow:auto; font-size:11.5px; color:var(--dim); white-space:pre-wrap;
+  }
+  .section-title{ font-size:13px; color:var(--text); margin:18px 0 8px 0; font-weight:700; }
+  .note{ color:var(--dim); font-size:11.5px; margin-top:4px; }
+  #resultsWrap{ background:var(--panel); border:1px solid var(--border); border-radius:8px; overflow:auto; max-height:520px; }
+  .empty{ color:var(--dim); padding:30px; text-align:center; }
+  code{ background:var(--panel2); padding:1px 5px; border-radius:4px; }
+</style>
+</head>
+<body>
+
+<h1>Root Menu Fixer/Porter</h1>
+<div class="sub">Drop your Il2CppDumper <code>dump.cs</code> and your menu <code>.js</code>/<code>.ts</code>. Everything runs in your browser — nothing is uploaded anywhere. Matches are made by exact symbol name only; unmatched or ambiguous offsets are flagged, never guessed.</div>
+
+<div class="grid">
+  <div class="drop" id="dropDump">
+    <div class="label">dump.cs</div>
+    <div class="hint">Il2CppDumper output (click or drag &amp; drop)</div>
+    <div class="fname" id="dumpFname"></div>
+    <input type="file" id="dumpInput" accept=".cs,.txt">
+  </div>
+  <div class="drop" id="dropMenu">
+    <div class="label">menu.js / menu.ts</div>
+    <div class="hint">Your Frida menu source (click or drag &amp; drop)</div>
+    <div class="fname" id="menuFname"></div>
+    <input type="file" id="menuInput" accept=".js,.ts,.mjs,.cjs,.txt">
+  </div>
+</div>
+
+<div class="actions">
+  <button id="analyzeBtn" disabled>Analyze</button>
+  <button class="secondary" id="downloadPatchedBtn" disabled>Download Patched Menu</button>
+  <button class="secondary" id="downloadReportBtn" disabled>Download Report (.md)</button>
+  <span class="stat" id="dumpStat">dump: not loaded</span>
+  <span class="stat" id="menuStat">menu: not loaded</span>
+</div>
+
+<div class="log" id="log">Waiting for files…</div>
+
+<div class="tabs" id="tabs" style="display:none">
+  <div class="tab active" data-filter="all">All</div>
+  <div class="tab" data-filter="fixed">Auto-fixed</div>
+  <div class="tab" data-filter="ok">Already OK</div>
+  <div class="tab" data-filter="suggest">Needs verification</div>
+  <div class="tab" data-filter="bad">Not found / needs port</div>
+</div>
+
+<div id="resultsWrap"><div class="empty">Load both files and hit Analyze.</div></div>
+
+<script>
+(function(){
+  "use strict";
+
+  // ---------- state ----------
+  let dumpText = null, dumpName = "", menuText = null, menuName = "";
+  let dumpIndex = null;      // parsed symbol tables
+  let findings = [];         // analysis results
+  let currentFilter = "all";
+
+  const $ = id => document.getElementById(id);
+  const log = (msg) => { const el = $("log"); el.textContent += "\n" + msg; el.scrollTop = el.scrollHeight; };
+  const resetLog = (msg) => { $("log").textContent = msg; };
+
+  function setupDrop(dropId, inputId, onLoad, accept){
+    const drop = $(dropId), input = $(inputId);
+    drop.addEventListener("click", () => input.click());
+    input.addEventListener("change", e => { if(e.target.files[0]) readFile(e.target.files[0], onLoad); });
+    drop.addEventListener("dragover", e => { e.preventDefault(); drop.classList.add("drag"); });
+    drop.addEventListener("dragleave", () => drop.classList.remove("drag"));
+    drop.addEventListener("drop", e => {
+      e.preventDefault(); drop.classList.remove("drag");
+      if(e.dataTransfer.files[0]) readFile(e.dataTransfer.files[0], onLoad);
+    });
+  }
+
+  function readFile(file, cb){
+    const reader = new FileReader();
+    reader.onload = ev => cb(file.name, ev.target.result);
+    reader.onerror = () => resetLog("Failed to read " + file.name);
+    reader.readAsText(file);
+  }
+
+  setupDrop("dropDump", "dumpInput", (name, text) => {
+    dumpName = name; dumpText = text;
+    $("dumpFname").textContent = name + " (" + (text.length/1024).toFixed(1) + " KB)";
+    $("dumpStat").innerHTML = "dump: <b>" + name + "</b>";
+    checkReady();
+  });
+
+  setupDrop("dropMenu", "menuInput", (name, text) => {
+    menuName = name; menuText = text;
+    $("menuFname").textContent = name + " (" + (text.length/1024).toFixed(1) + " KB)";
+    $("menuStat").innerHTML = "menu: <b>" + name + "</b>";
+    checkReady();
+  });
+
+  function checkReady(){
+    $("analyzeBtn").disabled = !(dumpText && menuText);
+  }
+
+  // ---------- dump.cs parser ----------
+  // Heuristic line-based parser for Il2CppDumper's dump.cs format.
+  // Tracks brace depth to know which class a field/method line belongs to.
+  function parseDumpCs(text){
+    const lines = text.split(/\r?\n/);
+    const classes = [];               // {namespace, name, fields:[], methods:[]}
+    const classStack = [];            // {ref, openDepth}
+    let depth = 0;
+    let currentNamespace = "";
+    let pendingRva = null;            // {rva, offset, va}
+
+    const nsRe   = /^\/\/\s*Namespace:\s*(.*)$/;
+    const rvaRe  = /\/\/\s*RVA:\s*0x([0-9A-Fa-f]+)\s*Offset:\s*0x([0-9A-Fa-f]+)\s*VA:\s*0x([0-9A-Fa-f]+)/;
+    const typeDeclRe = /^\s*(?:\[[^\]]*\]\s*)*(?:public|private|internal|protected)?\s*(?:static\s+|abstract\s+|sealed\s+|partial\s+)*(class|struct|interface|enum)\s+([A-Za-z_][A-Za-z0-9_]*)/;
+    const fieldRe = /^\s*(?:\[[^\]]*\]\s*)*(?:public|private|internal|protected)?\s*(?:static\s+|readonly\s+|const\s+|volatile\s+)*[\w\.\<\>\[\],\s]+?\s([A-Za-z_@][A-Za-z0-9_]*)\s*(?:=\s*[^;]+)?;\s*\/\/\s*0x([0-9A-Fa-f]+)/;
+    const methodRe = /^\s*(?:\[[^\]]*\]\s*)*(?:public|private|internal|protected)?\s*(?:static\s+|virtual\s+|override\s+|abstract\s+|sealed\s+|new\s+|extern\s+|async\s+)*[\w\.\<\>\[\],\s]+?\s([A-Za-z_~][A-Za-z0-9_]*)\s*\(([^;{}]*)\)\s*(\{|\;)/;
+
+    for(let i=0;i<lines.length;i++){
+      const line = lines[i];
+
+      const nsm = nsRe.exec(line.trim());
+      if(nsm){ currentNamespace = nsm[1].trim(); continue; }
+
+      const rm = rvaRe.exec(line);
+      if(rm){ pendingRva = { rva: rm[1], offset: rm[2], va: rm[3] }; continue; }
+
+      const td = typeDeclRe.exec(line);
+      if(td){
+        const rec = { namespace: currentNamespace, name: td[2], kind: td[1], fields: [], methods: [], line: i+1 };
+        classes.push(rec);
+        classStack.push({ ref: rec, openDepth: null }); // openDepth set when we see its '{'
+      }
+
+      // attach field/method if we're inside a class and haven't yet seen complexity issues
+      if(classStack.length){
+        const top = classStack[classStack.length-1].ref;
+        const fm = fieldRe.exec(line);
+        if(fm){
+          top.fields.push({ name: fm[1], offset: fm[2], line: i+1, raw: line.trim() });
+        } else {
+          const mm = methodRe.exec(line);
+          if(mm && pendingRva){
+            top.methods.push({ name: mm[1], rva: pendingRva.rva, offset: pendingRva.offset, va: pendingRva.va, line: i+1, raw: line.trim() });
+          }
+        }
+      }
+      // a method line consumes the pending RVA comment that preceded it
+      if(methodRe.test(line)) pendingRva = null;
+
+      // brace depth tracking (naive char count, ignores strings - acceptable for dump.cs)
+      for(const ch of line){
+        if(ch === "{"){
+          depth++;
+          if(classStack.length && classStack[classStack.length-1].openDepth === null){
+            classStack[classStack.length-1].openDepth = depth;
+          }
+        } else if(ch === "}"){
+          depth--;
+          while(classStack.length && classStack[classStack.length-1].openDepth !== null && depth < classStack[classStack.length-1].openDepth){
+            classStack.pop();
+          }
+        }
+      }
+    }
+
+    // build lookup indices
+    const classByName = new Map();     // lower(name) -> [classRec,...]
+    const fieldIndex = new Map();      // lower(fieldName) -> [{className, namespace, offset}]
+    const methodIndex = new Map();     // lower(methodName) -> [{className, namespace, rva, offset, va}]
+
+    for(const c of classes){
+      const key = c.name.toLowerCase();
+      if(!classByName.has(key)) classByName.set(key, []);
+      classByName.get(key).push(c);
+
+      for(const f of c.fields){
+        const fk = f.name.toLowerCase();
+        if(!fieldIndex.has(fk)) fieldIndex.set(fk, []);
+        fieldIndex.get(fk).push({ className: c.name, namespace: c.namespace, offset: f.offset });
+      }
+      for(const m of c.methods){
+        const mk = m.name.toLowerCase();
+        if(!methodIndex.has(mk)) methodIndex.set(mk, []);
+        methodIndex.get(mk).push({ className: c.name, namespace: c.namespace, rva: m.rva, offset: m.offset, va: m.va });
+      }
+    }
+
+    return { classes, classByName, fieldIndex, methodIndex };
+  }
+
+  // ---------- menu.js/ts scanner ----------
+  function scanMenu(text){
+    const lines = text.split(/\r?\n/);
+    const nameRefs = [];   // {kind:'class'|'method'|'field', name, line}
+    const hexRefs  = [];   // {varName, hex, line, context}
+
+    const classCallRe  = /\.class\(\s*["'`]([^"'`]+)["'`]/g;
+    const methodCallRe = /\.method(?:<[^>]*>)?\(\s*["'`]([^"'`]+)["'`]/g;
+    const fieldCallRe  = /\.field(?:<[^>]*>)?\(\s*["'`]([^"'`]+)["'`]/g;
+
+    const hexAssignRe  = /(?:const|let|var)\s+([A-Za-z_$][A-Za-z0-9_$]*)\s*(?::\s*[\w<>\[\]\. ]+)?\s*=\s*(?:ptr\(\s*)?["'`]?(0x[0-9A-Fa-f]{2,})/;
+    const hexPropRe     = /([A-Za-z_$][A-Za-z0-9_$]*)\s*:\s*(?:ptr\(\s*)?["'`]?(0x[0-9A-Fa-f]{2,})/;
+
+    for(let i=0;i<lines.length;i++){
+      const line = lines[i];
+      let m;
+      classCallRe.lastIndex = 0; methodCallRe.lastIndex = 0; fieldCallRe.lastIndex = 0;
+      while((m = classCallRe.exec(line))) nameRefs.push({ kind:"class", name:m[1], line:i+1 });
+      while((m = methodCallRe.exec(line))) nameRefs.push({ kind:"method", name:m[1], line:i+1 });
+      while((m = fieldCallRe.exec(line))) nameRefs.push({ kind:"field", name:m[1], line:i+1 });
+
+      let hm = hexAssignRe.exec(line) || hexPropRe.exec(line);
+      if(hm){
+        // context: trailing comment on same line, else previous non-blank comment line
+        let context = "";
+        const cIdx = line.indexOf("//");
+        if(cIdx !== -1) context = line.slice(cIdx+2).trim();
+        if(!context){
+          for(let j=i-1;j>=0 && j>i-3;j--){
+            const prev = lines[j].trim();
+            if(!prev) continue;
+            if(prev.startsWith("//")){ context = prev.replace(/^\/\/\s*/,""); }
+            break;
+          }
+        }
+        hexRefs.push({ varName: hm[1], hex: hm[2].toLowerCase(), line: i+1, context, raw: line });
+      }
+    }
+    return { nameRefs, hexRefs };
+  }
+
+  // ---------- matching ----------
+  function tokenize(s){
+    return s
+      .replace(/0x[0-9a-f]+/gi, " ")
+      .split(/[^A-Za-z0-9]+/)
+      .flatMap(t => t.split(/(?<=[a-z0-9])(?=[A-Z])/)) // split camelCase
+      .map(t => t.toLowerCase())
+      .filter(t => t.length >= 3 && !["offset","addr","address","ptr","rva","the","var","const","let"].includes(t));
+  }
+
+  function bestFuzzyMatch(tokens, dumpIndex){
+    // search class/method/field name indices for token overlap
+    const pools = [
+      { map: dumpIndex.methodIndex, type: "method" },
+      { map: dumpIndex.fieldIndex, type: "field" },
+      { map: dumpIndex.classByName, type: "class" }
+    ];
+    let candidates = [];
+    for(const t of tokens){
+      for(const pool of pools){
+        for(const [key, entries] of pool.map.entries()){
+          if(key.includes(t) || t.includes(key)){
+            for(const e of (Array.isArray(entries) ? entries : [entries])){
+              candidates.push({ type: pool.type, key, entry: e, score: Math.min(key.length, t.length) });
+            }
+          }
+        }
+      }
+    }
+    candidates.sort((a,b) => b.score - a.score);
+    // dedupe
+    const seen = new Set(); const out = [];
+    for(const c of candidates){
+      const sig = c.type+":"+c.key+":"+JSON.stringify(c.entry);
+      if(seen.has(sig)) continue;
+      seen.add(sig); out.push(c);
+      if(out.length >= 3) break;
+    }
+    return out;
+  }
+
+  function analyze(){
+    resetLog("Parsing dump.cs…");
+    dumpIndex = parseDumpCs(dumpText);
+    log("Parsed " + dumpIndex.classes.length + " types, " +
+        dumpIndex.fieldIndex.size + " unique field names, " +
+        dumpIndex.methodIndex.size + " unique method names.");
+
+    log("Scanning menu file…");
+    const scan = scanMenu(menuText);
+    log("Found " + scan.nameRefs.length + " name-based references and " + scan.hexRefs.length + " hardcoded hex offsets.");
+
+    findings = [];
+
+    // name refs: class/method/field resolved at runtime by name -> just verify existence
+    for(const ref of scan.nameRefs){
+      const key = ref.name.toLowerCase();
+      let hit = null;
+      if(ref.kind === "class") hit = dumpIndex.classByName.get(key);
+      else if(ref.kind === "method") hit = dumpIndex.methodIndex.get(key);
+      else if(ref.kind === "field") hit = dumpIndex.fieldIndex.get(key);
+
+      if(hit && hit.length){
+        findings.push({
+          status: "ok", refType: "name:"+ref.kind, line: ref.line,
+          original: ref.name,
+          detail: hit.length === 1
+            ? describeHit(ref.kind, hit[0])
+            : hit.length + " matches in dump (ambiguous namespace, name itself present — fine for runtime by-name resolution)",
+          newValue: null
+        });
+      } else {
+        findings.push({
+          status: "bad", refType: "name:"+ref.kind, line: ref.line,
+          original: ref.name,
+          detail: "No " + ref.kind + " named \"" + ref.name + "\" found anywhere in this dump — renamed, stripped, or wrong game/build. Needs manual port.",
+          newValue: null
+        });
+      }
+    }
+
+    // hex refs: try exact token match first, then fuzzy
+    for(const ref of scan.hexRefs){
+      const tokens = Array.from(new Set([...tokenize(ref.varName), ...tokenize(ref.context)]));
+      let exact = null;
+      for(const t of tokens){
+        if(dumpIndex.methodIndex.has(t)){ exact = { type:"method", key:t, entries: dumpIndex.methodIndex.get(t) }; break; }
+        if(dumpIndex.fieldIndex.has(t)){ exact = { type:"field", key:t, entries: dumpIndex.fieldIndex.get(t) }; break; }
+        if(dumpIndex.classByName.has(t)){ exact = { type:"class", key:t, entries: dumpIndex.classByName.get(t) }; break; }
+      }
+
+      if(exact && exact.entries.length === 1){
+        const e = exact.entries[0];
+        const newHex = exact.type === "method" ? ("0x"+e.rva) : exact.type === "field" ? ("0x"+e.offset) : null;
+        if(newHex){
+          if(newHex.toLowerCase() === ref.hex.toLowerCase()){
+            findings.push({
+              status: "ok", refType: "hex", line: ref.line, original: ref.varName + " = " + ref.hex,
+              detail: "Matches current dump exactly (" + describeHit(exact.type, e) + ").", newValue: null
+            });
+          } else {
+            findings.push({
+              status: "fixed", refType: "hex", line: ref.line, original: ref.varName + " = " + ref.hex,
+              detail: "Exact name match on \"" + exact.key + "\" (" + describeHit(exact.type, e) + "). Old value is stale.",
+              newValue: newHex, oldHex: ref.hex
+            });
+          }
+          continue;
+        }
+      }
+
+      // fuzzy fallback
+      const fz = bestFuzzyMatch(tokens, dumpIndex);
+      if(fz.length){
+        findings.push({
+          status: "suggest", refType: "hex", line: ref.line, original: ref.varName + " = " + ref.hex,
+          detail: "No exact name match. Closest candidates: " + fz.map(c => describeHit(c.type, c.entry)).join("  |  "),
+          newValue: null
+        });
+      } else {
+        findings.push({
+          status: "bad", refType: "hex", line: ref.line, original: ref.varName + " = " + ref.hex,
+          detail: "No matching symbol name or token found anywhere in dump. Needs manual identification (AOB scan / ReClass).",
+          newValue: null
+        });
+      }
+    }
+
+    log("Analysis complete: " + findings.length + " findings.");
+    renderResults();
+    $("downloadPatchedBtn").disabled = findings.filter(f=>f.status==="fixed").length === 0;
+    $("downloadReportBtn").disabled = findings.length === 0;
+    $("tabs").style.display = "flex";
+  }
+
+  function describeHit(type, e){
+    if(type === "method") return (e.className ? e.className+"." : "") + "method RVA 0x" + e.rva;
+    if(type === "field") return (e.className ? e.className+"." : "") + "field offset 0x" + e.offset;
+    if(type === "class") return (e.namespace ? e.namespace+"." : "") + e.name + " (class)";
+    return JSON.stringify(e);
+  }
+
+  function renderResults(){
+    const wrap = $("resultsWrap");
+    const filtered = currentFilter === "all" ? findings : findings.filter(f => f.status === currentFilter);
+    if(!filtered.length){ wrap.innerHTML = "<div class='empty'>No findings in this category.</div>"; return; }
+
+    const badgeMap = { ok:["ok","OK"], fixed:["fixed","AUTO-FIXED"], suggest:["suggest","VERIFY"], bad:["bad","NOT FOUND"] };
+    let html = "<table><thead><tr><th>Line</th><th>Type</th><th>Status</th><th>Reference</th><th>Detail</th></tr></thead><tbody>";
+    for(const f of filtered){
+      const [cls, label] = badgeMap[f.status];
+      html += "<tr>" +
+        "<td class='mono dim'>" + f.line + "</td>" +
+        "<td class='mono dim'>" + f.refType + "</td>" +
+        "<td><span class='badge " + cls + "'>" + label + "</span></td>" +
+        "<td class='mono'>" + escapeHtml(f.original) + (f.newValue ? " <span class='dim'>&rarr;</span> <span style='color:var(--accent2)'>" + f.newValue + "</span>" : "") + "</td>" +
+        "<td>" + escapeHtml(f.detail) + "</td>" +
+        "</tr>";
+    }
+    html += "</tbody></table>";
+    wrap.innerHTML = html;
+  }
+
+  function escapeHtml(s){
+    return String(s).replace(/[&<>"']/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
+  }
+
+  document.querySelectorAll(".tab").forEach(tab => {
+    tab.addEventListener("click", () => {
+      document.querySelectorAll(".tab").forEach(t => t.classList.remove("active"));
+      tab.classList.add("active");
+      currentFilter = tab.dataset.filter;
+      renderResults();
+    });
+  });
+
+  // ---------- patched file generation ----------
+  function buildPatchedMenu(){
+    const lines = menuText.split(/\r?\n/);
+    // index findings by line, only act on 'fixed' (hex rewrite) and 'bad'/'suggest' (insert TODO above)
+    const byLine = new Map();
+    for(const f of findings){
+      if(!byLine.has(f.line)) byLine.set(f.line, []);
+      byLine.get(f.line).push(f);
+    }
+
+    const out = [];
+    for(let i=0;i<lines.length;i++){
+      const lineNo = i+1;
+      const items = byLine.get(lineNo) || [];
+      // insert TODO comments above the line for bad/suggest
+      for(const f of items){
+        if(f.status === "bad"){
+          out.push(indentOf(lines[i]) + "// TODO-PORT: " + f.refType + " \"" + f.original + "\" — " + f.detail);
+        } else if(f.status === "suggest"){
+          out.push(indentOf(lines[i]) + "// TODO-VERIFY: " + f.refType + " \"" + f.original + "\" — " + f.detail);
+        }
+      }
+      let line = lines[i];
+      // apply confident hex rewrites on this line
+      for(const f of items){
+        if(f.status === "fixed" && f.oldHex && f.newValue){
+          const re = new RegExp(f.oldHex.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"), "i");
+          if(re.test(line)){
+            line = line.replace(re, f.newValue) + "  // AUTO-FIXED: was " + f.oldHex + " -> " + f.newValue;
+          }
+        }
+      }
+      out.push(line);
+    }
+    return out.join("\n");
+  }
+  function indentOf(line){
+    const m = /^(\s*)/.exec(line);
+    return m ? m[1] : "";
+  }
+
+  function buildReport(){
+    const counts = { ok:0, fixed:0, suggest:0, bad:0 };
+    for(const f of findings) counts[f.status]++;
+    let md = "# IL2CPP Menu Fixer Report\n\n";
+    md += "- Dump file: `" + dumpName + "`\n";
+    md += "- Menu file: `" + menuName + "`\n";
+    md += "- Generated: " + new Date().toISOString() + "\n\n";
+    md += "## Summary\n\n";
+    md += "| Status | Count |\n|---|---|\n";
+    md += "| Already OK | " + counts.ok + " |\n";
+    md += "| Auto-fixed | " + counts.fixed + " |\n";
+    md += "| Needs verification | " + counts.suggest + " |\n";
+    md += "| Not found / needs port | " + counts.bad + " |\n\n";
+    md += "**Note:** matching is exact-name-based for auto-fixes only. \"Needs verification\" entries are fuzzy token matches — confirm in ReClass/IDA before trusting them. \"Not found\" means the symbol doesn't exist anywhere in the supplied dump under that name; it does not mean the game changed that feature, only that this dump doesn't have it under this name.\n\n";
+    md += "## Findings\n\n";
+    for(const f of findings){
+      md += "### Line " + f.line + " — " + f.refType + " — " + f.status.toUpperCase() + "\n\n";
+      md += "- Reference: `" + f.original + "`" + (f.newValue ? " → `" + f.newValue + "`" : "") + "\n";
+      md += "- " + f.detail + "\n\n";
+    }
+    return md;
+  }
+
+  let downloadsNs = null;
+  (async () => {
+    try {
+      downloadsNs = (window.claude && window.claude.use) ? await window.claude.use("downloads") : null;
+    } catch(e) { downloadsNs = null; }
+    if(!downloadsNs){
+      log("Note: download capability unavailable in this view — Download buttons won't be able to save files here.");
+    }
+  })();
+
+  async function download(filename, content){
+    if(!downloadsNs){
+      log("Can't save files in this view (downloads capability unavailable).");
+      return;
+    }
+    try{
+      await downloadsNs.save({ filename, data: content });
+    } catch(err){
+      log("Download failed: " + (err && err.code ? err.code : String(err)));
+    }
+  }
+
+  $("analyzeBtn").addEventListener("click", analyze);
+  $("downloadPatchedBtn").addEventListener("click", () => {
+    const patched = buildPatchedMenu();
+    const base = menuName.replace(/\.(js|ts|mjs|cjs|txt)$/i, "");
+    const ext = (menuName.match(/\.(js|ts|mjs|cjs|txt)$/i) || [".js"])[0];
+    download(base + ".fixed" + ext, patched);
+  });
+  $("downloadReportBtn").addEventListener("click", () => {
+    download("fixer-report.md", buildReport());
+  });
+
+})();
+</script>
+</body>
+</html>
